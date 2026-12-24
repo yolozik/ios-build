@@ -1,13 +1,13 @@
 name: build
 on:
   push:
-    branches: [ main ]
+    branches: [ x26 ]
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 355
     env:
       SRC: /Users/Shared/telegram-ios
@@ -19,8 +19,8 @@ jobs:
       - name: Machine
         run: |
           sysctl -n hw.ncpu hw.memsize; df -h /System/Volumes/Data; ls -d /Applications/Xcode*
-          V=$(readlink -f /Applications/Xcode_27.1.app || echo /Applications/Xcode_27.1.app)
-          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer; xcodebuild -version
+          V=$(readlink -f /Applications/Xcode_26.6.app || echo /Applications/Xcode_26.6.app)
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer; xcodebuild -version
           for x in /Applications/Xcode*.app; do [ -L "$x" ] && continue; [ "$(readlink -f "$x")" = "$V" ] || sudo rm -rf "$x"; done
           sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet
           df -h /System/Volumes/Data
@@ -35,8 +35,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /Users/Shared/bazel-disk-cache
-          key: bdc-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: bdc-
+          key: bdc26-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bdc26-
       - name: Build
         id: build
         env:
@@ -53,7 +53,7 @@ jobs:
           P
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs > /dev/null
           touch /Users/Shared/started
-          perl -e 'alarm 18600; exec @ARGV' python3 -u build-system/Make/Make.py --bazelUserRoot=/private/var/tmp/_bazel_containerhost --cacheDir="$BDC" \
+          perl -e 'alarm 18600; exec @ARGV' python3 -u build-system/Make/Make.py --overrideXcodeVersion --bazelUserRoot=/private/var/tmp/_bazel_containerhost --cacheDir="$BDC" \
             build --configurationPath=/Users/Shared/configuration.json --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 --buildNumber=$((40000 + GITHUB_RUN_NUMBER)) --outputBuildArtifactsPath=/Users/Shared/out > /Users/Shared/build.log 2>&1 &
           PID=$!; N=0; gh release create "progress$GITHUB_RUN_NUMBER" --title "progress $GITHUB_RUN_NUMBER" --notes "started" --prerelease || true
@@ -95,4 +95,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /Users/Shared/bazel-disk-cache
-          key: bdc-${{ github.run_id }}-${{ github.run_attempt }}
+          key: bdc26-${{ github.run_id }}-${{ github.run_attempt }}
