@@ -1,0 +1,95 @@
+name: build
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 355
+    env:
+      SRC: /Users/Shared/telegram-ios
+      BDC: /Users/Shared/bazel-disk-cache
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          sysctl -n hw.ncpu hw.memsize; df -h /System/Volumes/Data; ls -d /Applications/Xcode*
+          V=$(readlink -f /Applications/Xcode_27.1.app || echo /Applications/Xcode_27.1.app)
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer; xcodebuild -version
+          for x in /Applications/Xcode*.app; do [ -L "$x" ] && continue; [ "$(readlink -f "$x")" = "$V" ] || sudo rm -rf "$x"; done
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet
+          df -h /System/Volumes/Data
+      - name: Source
+        run: |
+          mkdir -p "$SRC" "$BDC"; cd "$SRC"; git init -q; git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          git fetch -q --depth 1 origin "$(cat "$GITHUB_WORKSPACE/UPSTREAM")"; git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1 --jobs 4 2>&1 | tail -20
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do [ -e "$p" ] && git apply --whitespace=nowarn "$p" && echo "applied $(basename "$p")"; done; df -h /System/Volumes/Data
+      - name: Cache restore
+        uses: actions/cache/restore@v4
+        with:
+          path: /Users/Shared/bazel-disk-cache
+          key: bdc-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bdc-
+      - name: Build
+        id: build
+        env:
+          API_ID: ${{ secrets.TG_API_ID }}
+          API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          cd "$SRC"
+          if [[ "$API_ID" =~ ^[0-9]+$ && "$API_HASH" =~ ^[0-9a-f]{32}$ ]]; then echo "keys=yes" >> "$GITHUB_OUTPUT"; else echo "keys are not set: warm-up build"; echo "keys=no" >> "$GITHUB_OUTPUT"; API_ID=1; API_HASH=00000000000000000000000000000000; fi
+          export API_ID API_HASH
+          python3 - <<'P'
+          import json, os
+          c = json.load(open('build-system/appstore-configuration.json')); c['api_id'] = os.environ['API_ID']; c['api_hash'] = os.environ['API_HASH']
+          json.dump(c, open('/Users/Shared/configuration.json', 'w'))
+          P
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs > /dev/null
+          touch /Users/Shared/started
+          perl -e 'alarm 18600; exec @ARGV' python3 -u build-system/Make/Make.py --bazelUserRoot=/private/var/tmp/_bazel_containerhost --cacheDir="$BDC" \
+            build --configurationPath=/Users/Shared/configuration.json --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 --buildNumber=$((40000 + GITHUB_RUN_NUMBER)) --outputBuildArtifactsPath=/Users/Shared/out > /Users/Shared/build.log 2>&1 &
+          PID=$!; while kill -0 $PID 2>/dev/null; do sleep 60; tr '\r' '\n' < /Users/Shared/build.log | grep -v '^ *$' | tail -1 | cut -c1-200; done
+          wait $PID; R=$?; tail -60 /Users/Shared/build.log; df -h /System/Volumes/Data; du -sh "$BDC"; exit $R
+      - name: Seal
+        if: steps.build.outcome == 'success' && steps.build.outputs.keys == 'yes'
+        run: |
+          cd /Users/Shared/out; ls -la; openssl rand -hex 32 > k
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in Telegram.ipa -out app.enc -pass file:k; openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/seal.pub" -in k -out app.key; rm -f k
+          gh release create "b$GITHUB_RUN_NUMBER" app.enc app.key --title "build $GITHUB_RUN_NUMBER" --notes "encrypted build"
+      - name: Log
+        if: always()
+        env:
+          API_ID: ${{ secrets.TG_API_ID }}
+          API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          [ -s /Users/Shared/build.log ] || exit 0
+          python3 - <<'P'
+          import os, gzip
+          s = open('/Users/Shared/build.log', errors='replace').read().replace('\r', '\n')
+          for k in ('API_HASH', 'API_ID'):
+              v = os.environ.get(k) or ''
+              if len(v) > 3: s = s.replace(v, '***')
+          gzip.open('/Users/Shared/build.log.gz', 'wt').write(s)
+          P
+          gh release create "log$GITHUB_RUN_NUMBER" /Users/Shared/build.log.gz --title "log $GITHUB_RUN_NUMBER" --notes "build log" --prerelease
+      - name: Cache trim
+        if: always()
+        run: |
+          [ -e /Users/Shared/started ] || exit 0
+          du -sh "$BDC"; df -h /System/Volumes/Data
+      - name: Cache save
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /Users/Shared/bazel-disk-cache
+          key: bdc-${{ github.run_id }}-${{ github.run_attempt }}
