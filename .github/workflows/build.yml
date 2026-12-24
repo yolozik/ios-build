@@ -32,6 +32,7 @@ jobs:
           mkdir -p "$SRC" "$BDC"; cd "$SRC"; git init -q; git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
           git fetch -q --depth 1 origin "$(cat "$GITHUB_WORKSPACE/UPSTREAM")"; git checkout -q FETCH_HEAD
           git submodule update --init --recursive --depth 1 --jobs 4 2>&1 | tail -20
+          cp "$GITHUB_WORKSPACE"/profiles/*.mobileprovision build-system/fake-codesigning/profiles/   # the upstream ones expired 2026-10-30
           for p in "$GITHUB_WORKSPACE"/patches/*.patch; do [ -e "$p" ] && git apply --whitespace=nowarn "$p" && echo "applied $(basename "$p")"; done; df -h /System/Volumes/Data
       - name: Cache restore
         uses: actions/cache/restore@v4
