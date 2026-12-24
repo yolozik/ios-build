@@ -48,7 +48,7 @@ jobs:
           export API_ID API_HASH
           python3 - <<'P'
           import json, os
-          c = json.load(open('build-system/appstore-configuration.json')); c['api_id'] = os.environ['API_ID']; c['api_hash'] = os.environ['API_HASH']
+          c = json.load(open('build-system/appstore-configuration.json')); c['api_id'] = os.environ['API_ID']; c['api_hash'] = os.environ['API_HASH']; c['enable_icloud'] = False
           json.dump(c, open('/Users/Shared/configuration.json', 'w'))
           P
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs > /dev/null

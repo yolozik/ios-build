@@ -1,0 +1,357 @@
+diff --git a/submodules/TelegramCore/Sources/Account/AccountManager.swift b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+index 6e92795..35dedd8 100644
+--- a/submodules/TelegramCore/Sources/Account/AccountManager.swift
++++ b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+@@ -140,6 +140,7 @@ private var declaredEncodables: Void = {
+     declareEncodable(SourceReferenceMessageAttribute.self, f: { SourceReferenceMessageAttribute(decoder: $0) })
+     declareEncodable(SourceAuthorInfoMessageAttribute.self, f: { SourceAuthorInfoMessageAttribute(decoder: $0) })
+     declareEncodable(EditedMessageAttribute.self, f: { EditedMessageAttribute(decoder: $0) })
++    declareEncodable(KeptDeletedMessageAttribute.self, f: { KeptDeletedMessageAttribute(decoder: $0) })
+     declareEncodable(ReplyMarkupMessageAttribute.self, f: { ReplyMarkupMessageAttribute(decoder: $0) })
+     declareEncodable(OutgoingChatContextResultMessageAttribute.self, f: { OutgoingChatContextResultMessageAttribute(decoder: $0) })
+     declareEncodable(HttpReferenceMediaResource.self, f: { HttpReferenceMediaResource(decoder: $0) })
+diff --git a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
+index 737a85f..d742db2 100644
+--- a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
++++ b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
+@@ -139,6 +139,9 @@ private func syncCorePeerReadPush(postbox: Postbox, network: Network, peerId: Pe
+             return .single(.pushed(content: SyncCoreReadStateAnswerBox(.nothing)))
+         }
+         let pushed = SyncCoreReadStateAnswerBox(.pushed(namespace: namespace, state: readState))
++        if PrivacyGhostMode.hidesRead(peer) {
++            return .single(.pushed(content: pushed))
++        }
+         let sent: Signal<Void, SyncCoreRequestError>
+         if peerId.namespace == Namespaces.Peer.SecretChat {
+             // A read date of zero (nothing read yet, or a push no read accompanied) is not one the server takes
+@@ -292,6 +295,9 @@ private func syncCoreThreadReadPush(postbox: Postbox, network: Network, peerId:
+         return .discussion(inputPeer)
+     }
+     |> mapToSignal { request -> Signal<SyncCoreReadStateAnswer, NoError> in
++        if PrivacyGhostMode.isEnabled(.hideRead) {
++            return .single(.pushed(content: SyncCoreReadStateAnswerBox(.threadPushed(maxId: maxId))))
++        }
+         let sent: Signal<Void, SyncCoreRequestError>
+         switch request {
+         case nil:
+diff --git a/submodules/TelegramCore/Sources/State/HistoryViewStateValidation.swift b/submodules/TelegramCore/Sources/State/HistoryViewStateValidation.swift
+index 436b47d..0ea6ddc 100644
+--- a/submodules/TelegramCore/Sources/State/HistoryViewStateValidation.swift
++++ b/submodules/TelegramCore/Sources/State/HistoryViewStateValidation.swift
+@@ -1045,7 +1045,7 @@ private func validateBatch(postbox: Postbox, network: Network, transaction: Tran
+                                         return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: updatedTags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
+                                     })
+                                 } else {
+-                                    _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [id])
++                                    _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: keepDeletedMessages(transaction: transaction, ids: [id]))
+                                     Logger.shared.log("HistoryValidation", "deleting message \(id) in \(id.peerId)")
+                                 }
+                             }
+@@ -1249,7 +1249,7 @@ private func validateReplyThreadBatch(postbox: Postbox, network: Network, transa
+                 
+                     for id in removedMessageIds {
+                         if !validMessageIds.contains(id) {
+-                            _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [id])
++                            _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: keepDeletedMessages(transaction: transaction, ids: [id]))
+                             Logger.shared.log("HistoryValidation", "deleting thread message \(id) in \(id.peerId)")
+                         }
+                     }
+@@ -1704,7 +1704,7 @@ extension AccountStateManager.Impl {
+             }
+             for id in box.absent where !box.answerIds.contains(id) && transaction.messageExists(id: id) {
+                 // The server no longer has it, whatever the view's tag (I-1: untagging it kept a ghost, stamped).
+-                _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [id])
++                _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: keepDeletedMessages(transaction: transaction, ids: [id]))
+                 Logger.shared.log("HistoryValidation", "deleting message \(id) in \(id.peerId)")
+             }
+             if let tag = box.validation.tag {
+diff --git a/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift b/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
+index 7256668..5084a81 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
+@@ -53,7 +53,8 @@ private final class AccountPresenceManagerImpl {
+             }, queue: self.queue)
+             self.onlineTimer = timer
+             timer.start()
+-            request = self.network.request(Api.functions.account.updateStatus(offline: .boolFalse))
++            // Hidden online: the server is told "offline" on the same timer (sending a message makes the account online).
++            request = self.network.request(Api.functions.account.updateStatus(offline: PrivacyGhostMode.isEnabled(.hideOnline) ? .boolTrue : .boolFalse))
+         } else {
+             self.onlineTimer?.invalidate()
+             self.onlineTimer = nil
+diff --git a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
+index e8e0887..66c49e2 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
+@@ -144,7 +144,7 @@ private func actionFromActivity(_ activity: PeerInputActivity?) -> Api.SendMessa
+ private func requestActivity(postbox: Postbox, network: Network, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?, activity: PeerInputActivity?) -> Signal<Void, NoError> {
+     return postbox.transaction { transaction -> Signal<Void, NoError> in
+         if let peer = transaction.getPeer(peerId) {
+-            if peerId == accountPeerId {
++            if peerId == accountPeerId || PrivacyGhostMode.isEnabled(.hideTyping) {
+                 return .complete()
+             }
+             if let channel = peer as? TelegramChannel, case .broadcast = channel.info {
+diff --git a/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift b/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
+index 8709b8c..5812bee 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
+@@ -130,6 +130,9 @@ func managedSynchronizeConsumeMessageContentOperations(postbox: Postbox, network
+ }
+ 
+ private func synchronizeConsumeMessageContents(transaction: Transaction, network: Network, stateManager: AccountStateManager, peerId: PeerId, operation: SynchronizeConsumeMessageContentsOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
++    if PrivacyGhostMode.isEnabled(.hideRead) {
++        return .complete()
++    }
+     if peerId.namespace == Namespaces.Peer.CloudUser || peerId.namespace == Namespaces.Peer.CloudGroup {
+         return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: operation.messageIds.map { $0.id })), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "messages.readMessageContents" })
+         |> map(Optional.init)
+diff --git a/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift b/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
+index 342fef3..fd6acb7 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
+@@ -133,7 +133,7 @@ func managedSynchronizeViewStoriesOperations(postbox: Postbox, network: Network,
+ }
+ 
+ private func pushStoriesAreSeen(postbox: Postbox, network: Network, stateManager: AccountStateManager, peer: Peer, operation: SynchronizeViewStoriesOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
+-    guard let inputPeer = apiInputPeer(peer) else {
++    guard let inputPeer = apiInputPeer(peer), !PrivacyGhostMode.isEnabled(.hideStoryViews) else {
+         return .complete()
+     }
+     return requestRetryingTransientErrors(network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId)), once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
+diff --git a/submodules/TelegramCore/Sources/State/PendingThreadReads.swift b/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
+index 645c51d..79b34b4 100644
+--- a/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
++++ b/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
+@@ -99,6 +99,8 @@ private func pushThreadRead(postbox: Postbox, network: Network, item: PendingThr
+     |> mapToSignal { request -> Signal<Never, NoError> in
+         let sent: Signal<Void, NoError>
+         switch request {
++        case _ where PrivacyGhostMode.isEnabled(.hideRead):
++            sent = .single(Void())
+         case nil:
+             Logger.shared.log("SynchronizePeerReadStates", "\(peerId) thread \(item.threadId): read to \(item.maxId) cannot be sent (the chat is not stored or cannot be named); dropped")
+             sent = .single(Void())
+diff --git a/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift b/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift
+index 4f072ed..c9fb190 100644
+--- a/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift
++++ b/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift
+@@ -271,7 +271,7 @@ func confirmStoredMessagesOnce(accountPeerId: PeerId, postbox: Postbox, source:
+ func deleteStoredMessagesAsReceivedDeletion(transaction: Transaction, mediaBox: MediaBox, ids: [MessageId]) -> [MessageId] {
+     var regularIds: [MessageId] = []
+     var channelIds: [MessageId] = []
+-    for id in ids {
++    for id in keepDeletedMessages(transaction: transaction, ids: ids) {
+         if id.peerId.namespace == Namespaces.Peer.CloudChannel {
+             channelIds.append(id)
+         } else {
+diff --git a/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift b/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
+index 5244f7b..bf68b48 100644
+--- a/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
++++ b/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
+@@ -324,7 +324,16 @@ extension ReplayContext {
+         deleteEphemeralMessages(transaction: transaction, peerId: peerId, ids: ids)
+     }
+     
+-    func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
++    func applyDeleteMessagesWithGlobalIds(_ receivedIds: [Int32]) {
++        var ids = receivedIds
++        if PrivacyGhostMode.isEnabled(.keepDeleted) {
++            let stored = transaction.messageIdsForGlobalIds(receivedIds)
++            let kept = Set(stored.map(\.id)).subtracting(keepDeletedMessages(transaction: transaction, ids: stored).map(\.id))
++            ids = receivedIds.filter { !kept.contains($0) }
++            if ids.isEmpty {
++                return
++            }
++        }
+         // An id that names no stored message names no chat: the counters that could count it are forgotten.
+         let attributed = transaction.messageIdsForGlobalIds(ids).count
+         var resourceIds: [MediaResourceId] = []
+@@ -340,7 +349,11 @@ extension ReplayContext {
+         }
+     }
+     
+-    func applyDeleteMessages(_ ids: [MessageId]) {
++    func applyDeleteMessages(_ receivedIds: [MessageId]) {
++        let ids = keepDeletedMessages(transaction: transaction, ids: receivedIds)
++        if ids.isEmpty {
++            return
++        }
+         _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: ids, manualAddMessageThreadStatsDifference: { id, add, remove in
+             self.addMessageThreadStatsDifference(threadKey: id, remove: remove, addedMessagePeer: nil, addedMessageId: nil, isOutgoing: false)
+         })
+diff --git a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
+index ab53700..623fb1b 100644
+--- a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
++++ b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
+@@ -281,7 +281,21 @@ private func validatePeerReadState(network: Network, postbox: Postbox, stateMana
+     return maybeAppliedReadState
+ }
+ 
++/// A hidden read is not sent and counts as pushed, so its queued operation is confirmed.
+ private func pushPeerReadState(network: Network, postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, readState: PeerReadState) -> Signal<PeerReadState, PeerReadStateValidationError> {
++    return postbox.transaction { transaction -> Bool in
++        return PrivacyGhostMode.hidesRead(transaction.getPeer(peerId))
++    }
++    |> castError(PeerReadStateValidationError.self)
++    |> mapToSignal { hidesRead -> Signal<PeerReadState, PeerReadStateValidationError> in
++        if hidesRead {
++            return .single(readState)
++        }
++        return sendPeerReadState(network: network, postbox: postbox, stateManager: stateManager, peerId: peerId, readState: readState)
++    }
++}
++
++private func sendPeerReadState(network: Network, postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, readState: PeerReadState) -> Signal<PeerReadState, PeerReadStateValidationError> {
+     if peerId.namespace == Namespaces.Peer.SecretChat {
+         // Decide whether a request is needed before looking the peer up: inputSecretChat fails
+         // with .retry when the peer is not a TelegramSecretChat, which would respin an operation
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift b/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift
+index 1974dca..0633bf9 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift
+@@ -2113,7 +2113,7 @@ func _internal_markStoryAsSeen(account: Account, peerId: PeerId, id: Int32, asPi
+             return transaction.getPeer(peerId).flatMap(apiInputPeer)
+         }
+         |> mapToSignal { inputPeer -> Signal<Never, NoError> in
+-            guard let inputPeer = inputPeer else {
++            guard let inputPeer = inputPeer, !PrivacyGhostMode.isEnabled(.hideStoryViews) else {
+                 return .complete()
+             }
+             
+diff --git a/submodules/TelegramCore/Sources/Utils/PrivacyGhostMode.swift b/submodules/TelegramCore/Sources/Utils/PrivacyGhostMode.swift
+new file mode 100644
+index 0000000..9408ead
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Utils/PrivacyGhostMode.swift
+@@ -0,0 +1,81 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++/// Local privacy switches of this build (Settings, section under "Devices"). Kept in the app's own defaults.
++public enum PrivacyGhostMode {
++    public enum Key: String, CaseIterable {
++        case hideOnline = "ghost.hideOnline"
++        case hideTyping = "ghost.hideTyping"
++        case hideRead = "ghost.hideRead"
++        case hideStoryViews = "ghost.hideStoryViews"
++        case keepDeleted = "ghost.keepDeleted"
++    }
++
++    public static func isEnabled(_ key: Key) -> Bool {
++        return UserDefaults.standard.bool(forKey: key.rawValue)
++    }
++
++    public static func setEnabled(_ key: Key, _ value: Bool) {
++        UserDefaults.standard.set(value, forKey: key.rawValue)
++    }
++
++    /// Reads of a broadcast channel are seen by nobody: they are sent as usual, so its counter stays right elsewhere.
++    static func hidesRead(_ peer: Peer?) -> Bool {
++        if !isEnabled(.hideRead) {
++            return false
++        }
++        if let channel = peer as? TelegramChannel, case .broadcast = channel.info {
++            return false
++        }
++        return true
++    }
++}
++
++/// A message its sender (or the chat's admin) deleted, kept on this device.
++public final class KeptDeletedMessageAttribute: MessageAttribute {
++    public let date: Int32
++
++    public init(date: Int32) {
++        self.date = date
++    }
++
++    required public init(decoder: PostboxDecoder) {
++        self.date = decoder.decodeInt32ForKey("d", orElse: 0)
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeInt32(self.date, forKey: "d")
++    }
++}
++
++/// Marks the stored cloud messages of `ids` as deleted instead of removing them (`keepDeleted`). Returns the ids that
++/// are still to be removed: all of them with the switch off, else the ones that cannot be kept.
++func keepDeletedMessages(transaction: Transaction, ids: [MessageId]) -> [MessageId] {
++    if !PrivacyGhostMode.isEnabled(.keepDeleted) {
++        return ids
++    }
++    var remaining: [MessageId] = []
++    for id in ids {
++        guard id.namespace == Namespaces.Message.Cloud, let message = transaction.getMessage(id) else {
++            remaining.append(id)
++            continue
++        }
++        if message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute }) {
++            continue
++        }
++        // A self-destructing message is not kept.
++        if message.attributes.contains(where: { $0 is AutoremoveTimeoutMessageAttribute || $0 is AutoclearTimeoutMessageAttribute }) {
++            remaining.append(id)
++            continue
++        }
++        let timestamp = Int32(CFAbsoluteTimeGetCurrent() + NSTimeIntervalSince1970)
++        transaction.updateMessage(id, update: { currentMessage in
++            let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
++            var attributes = currentMessage.attributes
++            attributes.append(KeptDeletedMessageAttribute(date: timestamp))
++            return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
++        })
++    }
++    return remaining
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
+index bf71cb2..8431828 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
+@@ -195,6 +195,10 @@ public func stringForMessageTimestampStatus(
+         dateText = strings.Message_RepeatAt(repeatString, dateText).string
+     }
+     
++    if message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute }) {
++        dateText = "\u{1F5D1} " + dateText
++    }
++    
+     if message.id.namespace == Namespaces.Message.ScheduledCloud, let _ = message.pendingProcessingAttribute {
+         return strings.Message_Approximate(dateText).string
+     }
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+index db6637d..33e7205 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+@@ -25,6 +25,7 @@ enum SettingsSection: Int, CaseIterable {
+     case proxy
+     case apps
+     case shortcuts
++    case ghost
+     case advanced
+     case payment
+     case extra
+@@ -261,6 +262,21 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
+         interaction.openSettings(.chatFolders)
+     }))
+     
++    let isRussian = presentationData.strings.primaryComponent.languageCode.hasPrefix("ru")
++    let ghostItems: [(PrivacyGhostMode.Key, String, String)] = [
++        (.hideOnline, "Скрывать «в сети»", "Hide Online"),
++        (.hideTyping, "Скрывать «печатает»", "Hide Typing"),
++        (.hideRead, "Не отправлять прочтение", "Don't Send Read Receipts"),
++        (.hideStoryViews, "Скрывать просмотр историй", "Hide Story Views"),
++        (.keepDeleted, "Сохранять удалённые", "Keep Deleted Messages")
++    ]
++    for (index, item) in ghostItems.enumerated() {
++        let key = item.0
++        items[.ghost]!.append(PeerInfoScreenSwitchItem(id: index, text: isRussian ? item.1 : item.2, value: PrivacyGhostMode.isEnabled(key), toggled: { value in
++            PrivacyGhostMode.setEnabled(key, value)
++        }))
++    }
++    
+     let notificationsWarning: Bool
+     if let settings = data.globalSettings {
+         notificationsWarning = shouldDisplayNotificationsPermissionWarning(status: settings.notificationAuthorizationStatus, suppressed:  settings.notificationWarningSuppressed)
