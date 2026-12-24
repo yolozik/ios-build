@@ -1,0 +1,13 @@
+name: probe
+on:
+  push:
+    branches: [ probe ]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps: [ { run: "date -u; uname -a" } ]
+  mac15:
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps: [ { run: "date -u; sysctl -n hw.ncpu hw.memsize; df -h /System/Volumes/Data; ls -d /Applications/Xcode*" } ]
