@@ -58,7 +58,12 @@ jobs:
           perl -e 'alarm 18600; exec @ARGV' python3 -u build-system/Make/Make.py --bazelUserRoot=/private/var/tmp/_bazel_containerhost --cacheDir="$BDC" \
             build --configurationPath=/Users/Shared/configuration.json --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 --buildNumber=$((40000 + GITHUB_RUN_NUMBER)) --outputBuildArtifactsPath=/Users/Shared/out > /Users/Shared/build.log 2>&1 &
-          PID=$!; while kill -0 $PID 2>/dev/null; do sleep 60; tr '\r' '\n' < /Users/Shared/build.log | grep -v '^ *$' | tail -1 | cut -c1-200; done
+          PID=$!; N=0; gh release create "progress$GITHUB_RUN_NUMBER" --title "progress $GITHUB_RUN_NUMBER" --notes "started" --prerelease || true
+          while kill -0 $PID 2>/dev/null; do
+            sleep 30; N=$((N + 1)); L=$(tr '\r' '\n' < /Users/Shared/build.log | grep -v '^ *$' | tail -3 | cut -c1-200 | sed "s/$API_HASH/***/g" || true); echo "$L" | tail -1
+            if [ $((N % 10)) = 2 ]; then gh release edit "progress$GITHUB_RUN_NUMBER" --notes "$(date -u +%T) keys=$(grep -o 'keys=.*' "$GITHUB_OUTPUT" | cut -d= -f2) free=$(df -h /System/Volumes/Data | awk 'END{print $4}') load=$(sysctl -n vm.loadavg)
+          $L" > /dev/null || true; fi
+          done
           wait $PID; R=$?; tail -60 /Users/Shared/build.log; df -h /System/Volumes/Data; du -sh "$BDC"; exit $R
       - name: Seal
         if: steps.build.outcome == 'success' && steps.build.outputs.keys == 'yes'
