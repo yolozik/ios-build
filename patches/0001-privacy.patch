@@ -1,17 +1,75 @@
+diff --git a/submodules/Postbox/Sources/MessageHistoryTable.swift b/submodules/Postbox/Sources/MessageHistoryTable.swift
+index 2b20b97..26089b2 100644
+--- a/submodules/Postbox/Sources/MessageHistoryTable.swift
++++ b/submodules/Postbox/Sources/MessageHistoryTable.swift
+@@ -1808,8 +1808,21 @@ final class MessageHistoryTable: Table {
+         })
+     }
+     
++    /// `message` with what its earlier stored version keeps (`SeedConfiguration.preservedMessageContent`).
++    private func messageWithPreservedContent(_ message: InternalStoreMessage, previousMessage: IntermediateMessage) -> InternalStoreMessage {
++        let previousAttributes = MessageHistoryTable.renderMessageAttributes(previousMessage)
++        let previousMedia: () -> [Media] = {
++            return self.renderMessageMedia(referencedMedia: previousMessage.referencedMedia, embeddedMediaData: previousMessage.embeddedMediaData)
++        }
++        guard let (attributes, media) = self.seedConfiguration.preservedMessageContent(message.id, previousMessage.text, previousAttributes, previousMedia, message.text, message.attributes, message.media) else {
++            return message
++        }
++        return message.withUpdatedAttributesAndMedia(attributes: attributes, media: media)
++    }
++    
+     private func justUpdate(_ index: MessageIndex, message: InternalStoreMessage, keepLocalTags: Bool, sharedKey: ValueBoxKey, sharedBuffer: WriteBuffer, sharedEncoder: PostboxEncoder, unsentMessageOperations: inout [IntermediateMessageHistoryUnsentOperation], updatedMessageTagSummaries: inout [MessageHistoryTagsSummaryKey: MessageHistoryTagNamespaceSummary], invalidateMessageTagSummaries: inout [InvalidatedMessageHistoryTagsSummaryEntryOperation], updatedGroupInfos: inout [MessageId: MessageGroupInfo], localTagsOperations: inout [IntermediateMessageHistoryLocalTagsOperation], timestampBasedMessageAttributesOperations: inout [TimestampBasedMessageAttributesOperation], updatedMedia: inout [MediaId: Media?], globalTagsOperations: inout [GlobalMessageHistoryTagsOperation]) -> (IntermediateMessage, MessageTags, Int64?)? {
+         if let previousMessage = self.getMessage(index) {
++            let message = self.messageWithPreservedContent(message, previousMessage: previousMessage)
+             var mediaToUpdate: [Media] = []
+             
+             var previousEmbeddedMediaWithIds: [(MediaId, Media)] = []
+diff --git a/submodules/Postbox/Sources/SeedConfiguration.swift b/submodules/Postbox/Sources/SeedConfiguration.swift
+index 5f196c1..de0e9ee 100644
+--- a/submodules/Postbox/Sources/SeedConfiguration.swift
++++ b/submodules/Postbox/Sources/SeedConfiguration.swift
+@@ -50,6 +50,9 @@ public final class SeedConfiguration {
+     public let getGlobalNotificationSettings: (Transaction) -> PostboxGlobalNotificationSettings?
+     public let defaultGlobalNotificationSettings: PostboxGlobalNotificationSettings
+     public let mergeMessageAttributes: ([MessageAttribute], inout [MessageAttribute]) -> Void
++    /// What is stored instead when a message is stored over its earlier version (id, the earlier text, attributes and
++    /// media, then the new ones); nil stores the new version as it is.
++    public let preservedMessageContent: (MessageId, String, [MessageAttribute], () -> [Media], String, [MessageAttribute], [Media]) -> ([MessageAttribute], [Media])?
+     public let decodeMessageThreadInfo: (CodableEntry) -> Message.AssociatedThreadInfo?
+     public let decodeAutoremoveTimeout: (CachedPeerData) -> Int32?
+     public let decodeDisplayPeerAsRegularChat: (CachedPeerData) -> Bool
+@@ -108,6 +111,7 @@ public final class SeedConfiguration {
+         getGlobalNotificationSettings: @escaping (Transaction) -> PostboxGlobalNotificationSettings?,
+         defaultGlobalNotificationSettings: PostboxGlobalNotificationSettings,
+         mergeMessageAttributes: @escaping ([MessageAttribute], inout [MessageAttribute]) -> Void,
++        preservedMessageContent: @escaping (MessageId, String, [MessageAttribute], () -> [Media], String, [MessageAttribute], [Media]) -> ([MessageAttribute], [Media])? = { _, _, _, _, _, _, _ in nil },
+         decodeMessageThreadInfo: @escaping (CodableEntry) -> Message.AssociatedThreadInfo?,
+         decodeAutoremoveTimeout: @escaping (CachedPeerData) -> Int32?,
+         decodeDisplayPeerAsRegularChat: @escaping (CachedPeerData) -> Bool,
+@@ -142,6 +146,7 @@ public final class SeedConfiguration {
+         self.getGlobalNotificationSettings = getGlobalNotificationSettings
+         self.defaultGlobalNotificationSettings = defaultGlobalNotificationSettings
+         self.mergeMessageAttributes = mergeMessageAttributes
++        self.preservedMessageContent = preservedMessageContent
+         self.decodeMessageThreadInfo = decodeMessageThreadInfo
+         self.decodeAutoremoveTimeout = decodeAutoremoveTimeout
+         self.decodeDisplayPeerAsRegularChat = decodeDisplayPeerAsRegularChat
 diff --git a/submodules/TelegramCore/Sources/Account/AccountManager.swift b/submodules/TelegramCore/Sources/Account/AccountManager.swift
-index 6e92795..35dedd8 100644
+index 6e92795..c4dbb96 100644
 --- a/submodules/TelegramCore/Sources/Account/AccountManager.swift
 +++ b/submodules/TelegramCore/Sources/Account/AccountManager.swift
-@@ -140,6 +140,7 @@ private var declaredEncodables: Void = {
+@@ -140,6 +140,9 @@ private var declaredEncodables: Void = {
      declareEncodable(SourceReferenceMessageAttribute.self, f: { SourceReferenceMessageAttribute(decoder: $0) })
      declareEncodable(SourceAuthorInfoMessageAttribute.self, f: { SourceAuthorInfoMessageAttribute(decoder: $0) })
      declareEncodable(EditedMessageAttribute.self, f: { EditedMessageAttribute(decoder: $0) })
 +    declareEncodable(KeptDeletedMessageAttribute.self, f: { KeptDeletedMessageAttribute(decoder: $0) })
++    declareEncodable(KeptExpiringMessageAttribute.self, f: { KeptExpiringMessageAttribute(decoder: $0) })
++    declareEncodable(MessageEditHistoryAttribute.self, f: { MessageEditHistoryAttribute(decoder: $0) })
      declareEncodable(ReplyMarkupMessageAttribute.self, f: { ReplyMarkupMessageAttribute(decoder: $0) })
      declareEncodable(OutgoingChatContextResultMessageAttribute.self, f: { OutgoingChatContextResultMessageAttribute(decoder: $0) })
      declareEncodable(HttpReferenceMediaResource.self, f: { HttpReferenceMediaResource(decoder: $0) })
 diff --git a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
-index 737a85f..d742db2 100644
+index 737a85f..5349154 100644
 --- a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 +++ b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 @@ -139,6 +139,9 @@ private func syncCorePeerReadPush(postbox: Postbox, network: Network, peerId: Pe
@@ -28,7 +86,7 @@ index 737a85f..d742db2 100644
          return .discussion(inputPeer)
      }
      |> mapToSignal { request -> Signal<SyncCoreReadStateAnswer, NoError> in
-+        if PrivacyGhostMode.isEnabled(.hideRead) {
++        if PrivacyGhostMode.isEnabled(.hideRead, peerId: peerId) {
 +            return .single(.pushed(content: SyncCoreReadStateAnswerBox(.threadPushed(maxId: maxId))))
 +        }
          let sent: Signal<Void, SyncCoreRequestError>
@@ -79,8 +137,21 @@ index 7256668..5084a81 100644
          } else {
              self.onlineTimer?.invalidate()
              self.onlineTimer = nil
+diff --git a/submodules/TelegramCore/Sources/State/ManagedAutoremoveMessageOperations.swift b/submodules/TelegramCore/Sources/State/ManagedAutoremoveMessageOperations.swift
+index 580977c..299e498 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedAutoremoveMessageOperations.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedAutoremoveMessageOperations.swift
+@@ -83,7 +83,7 @@ func managedAutoremoveMessageOperations(network: Network, postbox: Postbox, isRe
+ 
+                     if let message = transaction.getMessage(entry.messageId) {
+                         if message.id.peerId.namespace == Namespaces.Peer.SecretChat || isRemove {
+-                            _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [entry.messageId])
++                            _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: keepDeletedMessages(transaction: transaction, ids: [entry.messageId], expired: true))
+                         } else {
+                             transaction.updateMessage(message.id, update: { currentMessage in
+                                 var storeForwardInfo: StoreMessageForwardInfo?
 diff --git a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
-index e8e0887..66c49e2 100644
+index e8e0887..d5f6f3f 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
 @@ -144,7 +144,7 @@ private func actionFromActivity(_ activity: PeerInputActivity?) -> Api.SendMessa
@@ -88,26 +159,26 @@ index e8e0887..66c49e2 100644
      return postbox.transaction { transaction -> Signal<Void, NoError> in
          if let peer = transaction.getPeer(peerId) {
 -            if peerId == accountPeerId {
-+            if peerId == accountPeerId || PrivacyGhostMode.isEnabled(.hideTyping) {
++            if peerId == accountPeerId || PrivacyGhostMode.isEnabled(.hideTyping, peer: peer) {
                  return .complete()
              }
              if let channel = peer as? TelegramChannel, case .broadcast = channel.info {
 diff --git a/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift b/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
-index 8709b8c..5812bee 100644
+index 8709b8c..92c0f35 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
 @@ -130,6 +130,9 @@ func managedSynchronizeConsumeMessageContentOperations(postbox: Postbox, network
  }
  
  private func synchronizeConsumeMessageContents(transaction: Transaction, network: Network, stateManager: AccountStateManager, peerId: PeerId, operation: SynchronizeConsumeMessageContentsOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
-+    if PrivacyGhostMode.isEnabled(.hideRead) {
++    if PrivacyGhostMode.isEnabled(.hideRead, peerId: peerId) {
 +        return .complete()
 +    }
      if peerId.namespace == Namespaces.Peer.CloudUser || peerId.namespace == Namespaces.Peer.CloudGroup {
          return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: operation.messageIds.map { $0.id })), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "messages.readMessageContents" })
          |> map(Optional.init)
 diff --git a/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift b/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
-index 342fef3..fd6acb7 100644
+index 342fef3..a963711 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
 @@ -133,7 +133,7 @@ func managedSynchronizeViewStoriesOperations(postbox: Postbox, network: Network,
@@ -115,23 +186,36 @@ index 342fef3..fd6acb7 100644
  
  private func pushStoriesAreSeen(postbox: Postbox, network: Network, stateManager: AccountStateManager, peer: Peer, operation: SynchronizeViewStoriesOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
 -    guard let inputPeer = apiInputPeer(peer) else {
-+    guard let inputPeer = apiInputPeer(peer), !PrivacyGhostMode.isEnabled(.hideStoryViews) else {
++    guard let inputPeer = apiInputPeer(peer), !PrivacyGhostMode.isEnabled(.hideStoryViews, peer: peer) else {
          return .complete()
      }
      return requestRetryingTransientErrors(network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId)), once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
 diff --git a/submodules/TelegramCore/Sources/State/PendingThreadReads.swift b/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
-index 645c51d..79b34b4 100644
+index 645c51d..b7ea29b 100644
 --- a/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
 +++ b/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
 @@ -99,6 +99,8 @@ private func pushThreadRead(postbox: Postbox, network: Network, item: PendingThr
      |> mapToSignal { request -> Signal<Never, NoError> in
          let sent: Signal<Void, NoError>
          switch request {
-+        case _ where PrivacyGhostMode.isEnabled(.hideRead):
++        case _ where PrivacyGhostMode.isEnabled(.hideRead, peerId: peerId):
 +            sent = .single(Void())
          case nil:
              Logger.shared.log("SynchronizePeerReadStates", "\(peerId) thread \(item.threadId): read to \(item.maxId) cannot be sent (the chat is not stored or cannot be named); dropped")
              sent = .single(Void())
+diff --git a/submodules/TelegramCore/Sources/State/ProcessSecretChatIncomingDecryptedOperations.swift b/submodules/TelegramCore/Sources/State/ProcessSecretChatIncomingDecryptedOperations.swift
+index ad9e443..020e5ab 100644
+--- a/submodules/TelegramCore/Sources/State/ProcessSecretChatIncomingDecryptedOperations.swift
++++ b/submodules/TelegramCore/Sources/State/ProcessSecretChatIncomingDecryptedOperations.swift
+@@ -301,7 +301,7 @@ func processSecretChatIncomingDecryptedOperations(encryptionProvider: Encryption
+                                                 }
+                                             }
+                                         }
+-                                        _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: filteredMessageIds)
++                                        _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: keepDeletedMessages(transaction: transaction, ids: filteredMessageIds))
+                                     }
+                                 case .clearHistory:
+                                     _internal_clearHistory(transaction: transaction, mediaBox: mediaBox, peerId: peerId, threadId: nil, namespaces: .all)
 diff --git a/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift b/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift
 index 4f072ed..c9fb190 100644
 --- a/submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift
@@ -146,7 +230,7 @@ index 4f072ed..c9fb190 100644
              channelIds.append(id)
          } else {
 diff --git a/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift b/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
-index 5244f7b..bf68b48 100644
+index 5244f7b..df6e8d2 100644
 --- a/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
 +++ b/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
 @@ -324,7 +324,16 @@ extension ReplayContext {
@@ -156,7 +240,7 @@ index 5244f7b..bf68b48 100644
 -    func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
 +    func applyDeleteMessagesWithGlobalIds(_ receivedIds: [Int32]) {
 +        var ids = receivedIds
-+        if PrivacyGhostMode.isEnabled(.keepDeleted) {
++        if PrivacyGhostMode.isEnabled(.keepDeleted) || PrivacyGhostMode.isEnabled(.keepExpiring) {
 +            let stored = transaction.messageIdsForGlobalIds(receivedIds)
 +            let kept = Set(stored.map(\.id)).subtracting(keepDeletedMessages(transaction: transaction, ids: stored).map(\.id))
 +            ids = receivedIds.filter { !kept.contains($0) }
@@ -206,8 +290,22 @@ index ab53700..623fb1b 100644
      if peerId.namespace == Namespaces.Peer.SecretChat {
          // Decide whether a request is needed before looking the peer up: inputSecretChat fails
          // with .retry when the peer is not a TelegramSecretChat, which would respin an operation
+diff --git a/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift b/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift
+index 9fc2a6c..b506639 100644
+--- a/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift
++++ b/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift
+@@ -187,6 +187,9 @@ public let telegramPostboxSeedConfiguration: SeedConfiguration = {
+                 updated.append(previousEphemeralReplacement)
+             }
+         },
++        preservedMessageContent: { id, previousText, previousAttributes, previousMedia, updatedText, updatedAttributes, updatedMedia in
++            return preservedMessageContent(id: id, previousText: previousText, previousAttributes: previousAttributes, previousMedia: previousMedia, updatedText: updatedText, updatedAttributes: updatedAttributes, updatedMedia: updatedMedia)
++        },
+         decodeMessageThreadInfo: { entry in
+             guard let data = entry.get(MessageHistoryThreadData.self) else {
+                 return nil
 diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift b/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift
-index 1974dca..0633bf9 100644
+index 1974dca..d96ba9e 100644
 --- a/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift
 +++ b/submodules/TelegramCore/Sources/TelegramEngine/Messages/Stories.swift
 @@ -2113,7 +2113,7 @@ func _internal_markStoryAsSeen(account: Account, peerId: PeerId, id: Int32, asPi
@@ -215,21 +313,22 @@ index 1974dca..0633bf9 100644
          }
          |> mapToSignal { inputPeer -> Signal<Never, NoError> in
 -            guard let inputPeer = inputPeer else {
-+            guard let inputPeer = inputPeer, !PrivacyGhostMode.isEnabled(.hideStoryViews) else {
++            guard let inputPeer = inputPeer, !PrivacyGhostMode.isEnabled(.hideStoryViews, peerId: peerId) else {
                  return .complete()
              }
              
 diff --git a/submodules/TelegramCore/Sources/Utils/PrivacyGhostMode.swift b/submodules/TelegramCore/Sources/Utils/PrivacyGhostMode.swift
 new file mode 100644
-index 0000000..9408ead
+index 0000000..4f72490
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Utils/PrivacyGhostMode.swift
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,374 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
 +
-+/// Local privacy switches of this build (Settings, section under "Devices"). Kept in the app's own defaults.
++/// Local privacy switches of this build (Settings, section under "Devices"), with exceptions per chat (its profile). Kept
++/// in the app's own defaults.
 +public enum PrivacyGhostMode {
 +    public enum Key: String, CaseIterable {
 +        case hideOnline = "ghost.hideOnline"
@@ -237,6 +336,7 @@ index 0000000..9408ead
 +        case hideRead = "ghost.hideRead"
 +        case hideStoryViews = "ghost.hideStoryViews"
 +        case keepDeleted = "ghost.keepDeleted"
++        case keepExpiring = "ghost.keepExpiring"
 +    }
 +
 +    public static func isEnabled(_ key: Key) -> Bool {
@@ -247,15 +347,45 @@ index 0000000..9408ead
 +        UserDefaults.standard.set(value, forKey: key.rawValue)
 +    }
 +
++    /// Deleted and disappearing messages share one exception.
++    private static func exceptionKey(_ key: Key, peerId: PeerId) -> String {
++        let exceptionKey: Key = key == .keepExpiring ? .keepDeleted : key
++        return "\(exceptionKey.rawValue).except.\(peerId.toInt64())"
++    }
++
++    public static func isException(_ key: Key, peerId: PeerId) -> Bool {
++        return UserDefaults.standard.bool(forKey: exceptionKey(key, peerId: peerId))
++    }
++
++    public static func setException(_ key: Key, peerId: PeerId, _ value: Bool) {
++        if value {
++            UserDefaults.standard.set(true, forKey: exceptionKey(key, peerId: peerId))
++        } else {
++            UserDefaults.standard.removeObject(forKey: exceptionKey(key, peerId: peerId))
++        }
++    }
++
++    static func isEnabled(_ key: Key, peerId: PeerId) -> Bool {
++        return isEnabled(key) && !isException(key, peerId: peerId)
++    }
++
++    /// A secret chat follows the exceptions of the person it is with.
++    static func isEnabled(_ key: Key, peer: Peer) -> Bool {
++        if let secretChat = peer as? TelegramSecretChat {
++            return isEnabled(key, peerId: secretChat.regularPeerId)
++        }
++        return isEnabled(key, peerId: peer.id)
++    }
++
 +    /// Reads of a broadcast channel are seen by nobody: they are sent as usual, so its counter stays right elsewhere.
 +    static func hidesRead(_ peer: Peer?) -> Bool {
-+        if !isEnabled(.hideRead) {
-+            return false
++        guard let peer = peer else {
++            return isEnabled(.hideRead)
 +        }
 +        if let channel = peer as? TelegramChannel, case .broadcast = channel.info {
 +            return false
 +        }
-+        return true
++        return isEnabled(.hideRead, peer: peer)
 +    }
 +}
 +
@@ -276,53 +406,404 @@ index 0000000..9408ead
 +    }
 +}
 +
-+/// Marks the stored cloud messages of `ids` as deleted instead of removing them (`keepDeleted`). Returns the ids that
-+/// are still to be removed: all of them with the switch off, else the ones that cannot be kept.
-+func keepDeletedMessages(transaction: Transaction, ids: [MessageId]) -> [MessageId] {
-+    if !PrivacyGhostMode.isEnabled(.keepDeleted) {
++/// A message, or its media, that destroyed itself (view once, a media timer, the chat's auto-delete), kept on this device
++/// as an ordinary one.
++public final class KeptExpiringMessageAttribute: MessageAttribute {
++    public let date: Int32
++
++    public init(date: Int32) {
++        self.date = date
++    }
++
++    required public init(decoder: PostboxDecoder) {
++        self.date = decoder.decodeInt32ForKey("d", orElse: 0)
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeInt32(self.date, forKey: "d")
++    }
++}
++
++/// What an edited message looked like before each edit this device received, the oldest version first.
++public final class MessageEditHistoryAttribute: MessageAttribute {
++    public final class Version: PostboxCoding {
++        /// When this version appeared: the date of the edit that made it, 0 for the message as it was sent.
++        public let date: Int32
++        public let text: String
++        /// The attributes the version is drawn with (its formatting).
++        public let attributes: [MessageAttribute]
++        public let media: [Media]
++
++        init(date: Int32, text: String, attributes: [MessageAttribute], media: [Media]) {
++            self.date = date
++            self.text = text
++            self.attributes = attributes
++            self.media = media
++        }
++
++        public init(decoder: PostboxDecoder) {
++            self.date = decoder.decodeInt32ForKey("d", orElse: 0)
++            self.text = decoder.decodeStringForKey("t", orElse: "")
++            let attributes: [PostboxCoding] = decoder.decodeObjectArrayForKey("a")
++            self.attributes = attributes.compactMap { $0 as? MessageAttribute }
++            let media: [PostboxCoding] = decoder.decodeObjectArrayForKey("m")
++            self.media = media.compactMap { $0 as? Media }
++        }
++
++        public func encode(_ encoder: PostboxEncoder) {
++            encoder.encodeInt32(self.date, forKey: "d")
++            encoder.encodeString(self.text, forKey: "t")
++            let attributes: [PostboxCoding] = self.attributes.map { attribute -> PostboxCoding in
++                return attribute
++            }
++            encoder.encodeGenericObjectArray(attributes, forKey: "a")
++            let media: [PostboxCoding] = self.media.map { media -> PostboxCoding in
++                return media
++            }
++            encoder.encodeGenericObjectArray(media, forKey: "m")
++        }
++    }
++
++    public let versions: [Version]
++
++    init(versions: [Version]) {
++        self.versions = versions
++    }
++
++    required public init(decoder: PostboxDecoder) {
++        self.versions = decoder.decodeObjectArrayWithDecoderForKey("v")
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeObjectArray(self.versions, forKey: "v")
++    }
++
++    /// The attributes a version keeps: the ones its own content is drawn with.
++    public static func displayAttributes(_ attributes: [MessageAttribute]) -> [MessageAttribute] {
++        return attributes.filter { attribute in
++            return attribute is TextEntitiesMessageAttribute || attribute is RichTextMessageAttribute || attribute is MediaSpoilerMessageAttribute || attribute is InvertMediaMessageAttribute
++        }
++    }
++}
++
++public extension Message {
++    var editHistory: [MessageEditHistoryAttribute.Version] {
++        for attribute in self.attributes {
++            if let attribute = attribute as? MessageEditHistoryAttribute {
++                return attribute.versions
++            }
++        }
++        return []
++    }
++}
++
++/// The versions kept of one message: the first one and the latest ones (a bot may edit its message without end).
++private let maxMessageEditHistoryVersions = 100
++
++private func currentUnixTimestamp() -> Int32 {
++    return Int32(CFAbsoluteTimeGetCurrent() + NSTimeIntervalSince1970)
++}
++
++private func editDate(_ attributes: [MessageAttribute]) -> Int32 {
++    for attribute in attributes {
++        if let attribute = attribute as? EditedMessageAttribute {
++            return attribute.date
++        }
++    }
++    return 0
++}
++
++private func textEntities(_ attributes: [MessageAttribute]) -> [MessageTextEntity] {
++    for attribute in attributes {
++        if let attribute = attribute as? TextEntitiesMessageAttribute {
++            return attribute.entities
++        }
++    }
++    return []
++}
++
++private func richText(_ attributes: [MessageAttribute]) -> RichTextMessageAttribute? {
++    for attribute in attributes {
++        if let attribute = attribute as? RichTextMessageAttribute {
++            return attribute
++        }
++    }
++    return nil
++}
++
++/// The photo and files of a message, by which two versions are told apart (a link's preview loading is not an edit).
++private func contentMediaIds(_ media: [Media]) -> [MediaId] {
++    var result: [MediaId] = []
++    for item in media {
++        if item is TelegramMediaImage || item is TelegramMediaFile, let id = item.id {
++            result.append(id)
++        }
++    }
++    return result
++}
++
++private func hasSameContent(text lhsText: String, attributes lhsAttributes: [MessageAttribute], media lhsMedia: [Media], text rhsText: String, attributes rhsAttributes: [MessageAttribute], media rhsMedia: [Media]) -> Bool {
++    if lhsText != rhsText {
++        return false
++    }
++    if textEntities(lhsAttributes) != textEntities(rhsAttributes) {
++        return false
++    }
++    if richText(lhsAttributes)?.instantPage != richText(rhsAttributes)?.instantPage {
++        return false
++    }
++    return contentMediaIds(lhsMedia) == contentMediaIds(rhsMedia)
++}
++
++/// Removes the timers of a message whose media is kept: an auto-delete period of the chat stays.
++private func withoutMediaTimers(_ attributes: [MessageAttribute], media: [Media]) -> [MessageAttribute] {
++    return attributes.filter { attribute in
++        if attribute is AutoclearTimeoutMessageAttribute {
++            return false
++        }
++        if let attribute = attribute as? AutoremoveTimeoutMessageAttribute {
++            return !isMediaViewTimer(timeout: attribute.timeout, countdownBeginTime: attribute.countdownBeginTime, media: media)
++        }
++        return true
++    }
++}
++
++/// `SeedConfiguration.preservedMessageContent`: every new version of a stored message comes through here. Keeps the media
++/// an expired one would replace (`keepExpiring`), and what the message looked like before an edit.
++func preservedMessageContent(id: MessageId, previousText: String, previousAttributes: [MessageAttribute], previousMedia: () -> [Media], updatedText: String, updatedAttributes: [MessageAttribute], updatedMedia: [Media]) -> ([MessageAttribute], [Media])? {
++    var attributes = updatedAttributes
++    var media = updatedMedia
++    var isChanged = false
++
++    let previousKeptExpiring = previousAttributes.first(where: { $0 is KeptExpiringMessageAttribute })
++    if let previousKeptExpiring = previousKeptExpiring, !attributes.contains(where: { $0 is KeptExpiringMessageAttribute }) {
++        attributes = withoutMediaTimers(attributes, media: media)
++        attributes.append(previousKeptExpiring)
++        isChanged = true
++    }
++    if media.contains(where: { $0 is TelegramMediaExpiredContent }), previousKeptExpiring != nil || PrivacyGhostMode.isEnabled(.keepExpiring, peerId: id.peerId) {
++        let storedMedia = previousMedia()
++        if storedMedia.contains(where: { $0 is TelegramMediaImage || $0 is TelegramMediaFile }) {
++            media = storedMedia
++            attributes = withoutMediaTimers(attributes, media: storedMedia)
++            if !attributes.contains(where: { $0 is KeptExpiringMessageAttribute }) {
++                attributes.append(KeptExpiringMessageAttribute(date: currentUnixTimestamp()))
++            }
++            isChanged = true
++        }
++    }
++
++    guard id.namespace == Namespaces.Message.Cloud else {
++        return isChanged ? (attributes, media) : nil
++    }
++
++    let previousHistory = previousAttributes.first(where: { $0 is MessageEditHistoryAttribute }) as? MessageEditHistoryAttribute
++    var versions = previousHistory?.versions ?? []
++    var hasNewVersion = false
++    let previousEditDate = editDate(previousAttributes)
++    let updatedEditDate = editDate(updatedAttributes)
++    // An older copy of the message, from a request sent before the edit, is not an edit.
++    if updatedEditDate != 0 && updatedEditDate >= previousEditDate {
++        let storedMedia = previousMedia()
++        if !hasSameContent(text: previousText, attributes: previousAttributes, media: storedMedia, text: updatedText, attributes: updatedAttributes, media: media) {
++            let isRecorded = versions.last.flatMap { version -> Bool in
++                return hasSameContent(text: version.text, attributes: version.attributes, media: version.media, text: previousText, attributes: previousAttributes, media: storedMedia)
++            } ?? false
++            if !isRecorded {
++                let versionMedia = storedMedia.filter { item in
++                    return item is TelegramMediaImage || item is TelegramMediaFile || item is TelegramMediaWebpage
++                }
++                if versions.count >= maxMessageEditHistoryVersions {
++                    versions.remove(at: 1)
++                }
++                versions.append(MessageEditHistoryAttribute.Version(date: previousEditDate, text: previousText, attributes: MessageEditHistoryAttribute.displayAttributes(previousAttributes), media: versionMedia))
++                hasNewVersion = true
++            }
++        }
++    }
++    if hasNewVersion || (!versions.isEmpty && !attributes.contains(where: { $0 is MessageEditHistoryAttribute })) {
++        attributes.removeAll(where: { $0 is MessageEditHistoryAttribute })
++        attributes.append(MessageEditHistoryAttribute(versions: versions))
++        isChanged = true
++    }
++
++    return isChanged ? (attributes, media) : nil
++}
++
++/// Whether the message's auto-delete time has come: the server deletes it with the same update as a sender's deletion.
++private func isPastAutoremoveTime(_ message: Message) -> Bool {
++    guard let attribute = message.autoremoveAttribute, attribute.timeout != viewOnceTimeout, let countdownBeginTime = attribute.countdownBeginTime, countdownBeginTime != 0 else {
++        return false
++    }
++    return Int64(countdownBeginTime) + Int64(attribute.timeout) <= Int64(currentUnixTimestamp()) + 60
++}
++
++private func keepsMessage(_ message: Message, _ key: PrivacyGhostMode.Key) -> Bool {
++    if let author = message.author, PrivacyGhostMode.isException(key, peerId: author.id) {
++        return false
++    }
++    if let peer = message.peers[message.id.peerId] {
++        return PrivacyGhostMode.isEnabled(key, peer: peer)
++    }
++    return PrivacyGhostMode.isEnabled(key, peerId: message.id.peerId)
++}
++
++/// Marks the stored messages of `ids` as deleted instead of removing them (`keepDeleted`, or `keepExpiring` for the ones
++/// that destroyed themselves; `expired`: a timer on this device removes them). Returns the ids that are still to be
++/// removed: all of them with the switches off, else the ones that cannot be kept.
++func keepDeletedMessages(transaction: Transaction, ids: [MessageId], expired: Bool = false) -> [MessageId] {
++    if !PrivacyGhostMode.isEnabled(.keepDeleted) && !PrivacyGhostMode.isEnabled(.keepExpiring) {
 +        return ids
 +    }
 +    var remaining: [MessageId] = []
 +    for id in ids {
-+        guard id.namespace == Namespaces.Message.Cloud, let message = transaction.getMessage(id) else {
++        guard id.namespace == Namespaces.Message.Cloud || id.peerId.namespace == Namespaces.Peer.SecretChat, let message = transaction.getMessage(id) else {
 +            remaining.append(id)
 +            continue
 +        }
-+        if message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute }) {
++        let isTimed = message.attributes.contains(where: { $0 is AutoremoveTimeoutMessageAttribute || $0 is AutoclearTimeoutMessageAttribute })
++        let isKept = message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute })
++        if isKept && !isTimed {
 +            continue
 +        }
-+        // A self-destructing message is not kept.
-+        if message.attributes.contains(where: { $0 is AutoremoveTimeoutMessageAttribute || $0 is AutoclearTimeoutMessageAttribute }) {
-+            remaining.append(id)
-+            continue
++        let isExpired = expired || isPastAutoremoveTime(message)
++        if !isKept {
++            let isToBeKept: Bool
++            if isExpired {
++                isToBeKept = keepsMessage(message, .keepExpiring)
++            } else {
++                isToBeKept = keepsMessage(message, .keepDeleted) || (isTimed && keepsMessage(message, .keepExpiring))
++            }
++            if !isToBeKept {
++                remaining.append(id)
++                continue
++            }
 +        }
-+        let timestamp = Int32(CFAbsoluteTimeGetCurrent() + NSTimeIntervalSince1970)
++        let timestamp = currentUnixTimestamp()
 +        transaction.updateMessage(id, update: { currentMessage in
 +            let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
-+            var attributes = currentMessage.attributes
-+            attributes.append(KeptDeletedMessageAttribute(date: timestamp))
++            // Without its timers the message stays, and opens as an ordinary one.
++            var attributes = currentMessage.attributes.filter { attribute in
++                return !(attribute is AutoremoveTimeoutMessageAttribute || attribute is AutoclearTimeoutMessageAttribute)
++            }
++            if !isKept {
++                attributes.append(KeptDeletedMessageAttribute(date: timestamp))
++            }
++            if isExpired && !attributes.contains(where: { $0 is KeptExpiringMessageAttribute }) {
++                attributes.append(KeptExpiringMessageAttribute(date: timestamp))
++            }
 +            return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
 +        })
 +    }
 +    return remaining
 +}
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index 6013f52..0ff97fb 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -2087,7 +2087,8 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+         var needsSummarizeButton = false
+     
+         if incoming, case let .customChatContents(contents) = item.associatedData.subject, case .hashTagSearch = contents.kind {
+-            needsShareButton = true
++            // A row of the edit history (MessageEditHistoryContents) is not a stored message: it cannot be navigated to.
++            needsShareButton = item.message.id.namespace != Namespaces.Message.Local
+         } else if case .pinnedMessages = item.associatedData.subject {
+             needsShareButton = true
+             for media in item.message.media {
+@@ -2891,7 +2892,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+             if !displayHeader, case .peer = item.chatLocation, let channel = item.message.peers[item.message.id.peerId] as? TelegramChannel, channel.isForumOrMonoForum, item.message.associatedThreadInfo != nil {
+                 displayHeader = true
+             }
+-            if case let .customChatContents(contents) = item.associatedData.subject, case .hashTagSearch = contents.kind, let peer = item.message.peers[item.message.id.peerId] {
++            if case let .customChatContents(contents) = item.associatedData.subject, case .hashTagSearch = contents.kind, item.message.id.namespace != Namespaces.Message.Local, let peer = item.message.peers[item.message.id.peerId] {
+                 if let channel = peer as? TelegramChannel, case .broadcast = channel.info {
+                     
+                 } else {
 diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
-index bf71cb2..8431828 100644
+index bf71cb2..43c191d 100644
 --- a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
 +++ b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
-@@ -195,6 +195,10 @@ public func stringForMessageTimestampStatus(
+@@ -195,6 +195,12 @@ public func stringForMessageTimestampStatus(
          dateText = strings.Message_RepeatAt(repeatString, dateText).string
      }
      
-+    if message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute }) {
++    if message.attributes.contains(where: { $0 is KeptExpiringMessageAttribute }) {
++        dateText = "\u{1F525} " + dateText
++    } else if message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute }) {
 +        dateText = "\u{1F5D1} " + dateText
 +    }
 +    
      if message.id.namespace == Namespaces.Message.ScheduledCloud, let _ = message.pendingProcessingAttribute {
          return strings.Message_Approximate(dateText).string
      }
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+index 7dcf0dc..6232f89 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+@@ -39,6 +39,28 @@ private func peerVerificationDescriptionEntities(_ verification: PeerVerificatio
+     return result
+ }
+ 
++/// The chat's own exceptions from the privacy switches that are on (`PrivacyGhostMode`).
++private func ghostExceptionItems(peerId: EnginePeer.Id, isBroadcast: Bool, presentationData: PresentationData) -> [PeerInfoScreenItem] {
++    let isRussian = presentationData.strings.primaryComponent.languageCode.hasPrefix("ru")
++    var rows: [(key: PrivacyGhostMode.Key, isShown: Bool, russian: String, english: String)] = []
++    rows.append((key: .hideRead, isShown: !isBroadcast && PrivacyGhostMode.isEnabled(.hideRead), russian: "Отправлять прочтение", english: "Send Read Receipts"))
++    rows.append((key: .hideTyping, isShown: !isBroadcast && PrivacyGhostMode.isEnabled(.hideTyping), russian: "Показывать «печатает»", english: "Show Typing"))
++    rows.append((key: .hideStoryViews, isShown: PrivacyGhostMode.isEnabled(.hideStoryViews), russian: "Показывать просмотр историй", english: "Show Story Views"))
++    rows.append((key: .keepDeleted, isShown: PrivacyGhostMode.isEnabled(.keepDeleted) || PrivacyGhostMode.isEnabled(.keepExpiring), russian: "Не сохранять удалённые", english: "Don't Keep Deleted Messages"))
++    
++    var items: [PeerInfoScreenItem] = []
++    for (index, row) in rows.enumerated() where row.isShown {
++        let key = row.key
++        items.append(PeerInfoScreenSwitchItem(id: AnyHashable(index + 1), text: isRussian ? row.russian : row.english, value: PrivacyGhostMode.isException(key, peerId: peerId), toggled: { value in
++            PrivacyGhostMode.setException(key, peerId: peerId, value)
++        }))
++    }
++    if !items.isEmpty {
++        items.insert(PeerInfoScreenHeaderItem(id: 0, text: isRussian ? "ИСКЛЮЧЕНИЯ ПРИВАТНОСТИ" : "PRIVACY EXCEPTIONS"), at: 0)
++    }
++    return items
++}
++
+ enum InfoSection: Int, CaseIterable {
+     case unofficial
+     case community
+@@ -49,6 +71,7 @@ enum InfoSection: Int, CaseIterable {
+     case balances
+     case permissions
+     case peerInfoTrailing
++    case ghostExceptions
+     case peerSettings
+     case peerMembers
+     case channelMonoforum
+@@ -975,6 +998,23 @@ func infoItems(
+         }
+     }
+     
++    if let peer = data.peer, !isMyProfile, peer.id != context.account.peerId {
++        let exceptionPeerId: EnginePeer.Id
++        var isBroadcast = false
++        switch peer {
++        case let .secretChat(secretChat):
++            exceptionPeerId = secretChat.regularPeerId
++        case let .channel(channel):
++            exceptionPeerId = channel.id
++            if case .broadcast = channel.info {
++                isBroadcast = true
++            }
++        default:
++            exceptionPeerId = peer.id
++        }
++        items[.ghostExceptions]!.append(contentsOf: ghostExceptionItems(peerId: exceptionPeerId, isBroadcast: isBroadcast, presentationData: presentationData))
++    }
++    
+     var result: [(AnyHashable, [PeerInfoScreenItem])] = []
+     for section in InfoSection.allCases {
+         if let sectionItems = items[section], !sectionItems.isEmpty {
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
-index db6637d..33e7205 100644
+index db6637d..bc7f00d 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
 @@ -25,6 +25,7 @@ enum SettingsSection: Int, CaseIterable {
@@ -333,7 +814,7 @@ index db6637d..33e7205 100644
      case advanced
      case payment
      case extra
-@@ -261,6 +262,21 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
+@@ -261,6 +262,22 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
          interaction.openSettings(.chatFolders)
      }))
      
@@ -343,7 +824,8 @@ index db6637d..33e7205 100644
 +        (.hideTyping, "Скрывать «печатает»", "Hide Typing"),
 +        (.hideRead, "Не отправлять прочтение", "Don't Send Read Receipts"),
 +        (.hideStoryViews, "Скрывать просмотр историй", "Hide Story Views"),
-+        (.keepDeleted, "Сохранять удалённые", "Keep Deleted Messages")
++        (.keepDeleted, "Сохранять удалённые", "Keep Deleted Messages"),
++        (.keepExpiring, "Сохранять исчезающие", "Keep Disappearing Messages")
 +    ]
 +    for (index, item) in ghostItems.enumerated() {
 +        let key = item.0
@@ -355,3 +837,188 @@ index db6637d..33e7205 100644
      let notificationsWarning: Bool
      if let settings = data.globalSettings {
          notificationsWarning = shouldDisplayNotificationsPermissionWarning(status: settings.notificationAuthorizationStatus, suppressed:  settings.notificationWarningSuppressed)
+diff --git a/submodules/TelegramUI/Sources/ChatControllerContentData.swift b/submodules/TelegramUI/Sources/ChatControllerContentData.swift
+index bbfbf59..35f9ce0 100644
+--- a/submodules/TelegramUI/Sources/ChatControllerContentData.swift
++++ b/submodules/TelegramUI/Sources/ChatControllerContentData.swift
+@@ -1867,7 +1867,9 @@ extension ChatControllerImpl {
+                 if case let .customChatContents(customChatContents) = initialSubject {
+                     switch customChatContents.kind {
+                     case .hashTagSearch:
+-                        break
++                        if let customChatContents = customChatContents as? MessageEditHistoryContents {
++                            self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(customChatContents.title))], subtitle: customChatContents.subtitle, isEnabled: false)
++                        }
+                     case let .quickReplyMessageInput(shortcut, shortcutType):
+                         switch shortcutType {
+                         case .generic:
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+index 43adb0d..5d0d2e4 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+@@ -160,7 +160,7 @@ private func canViewReadStats(message: EngineRawMessage, participantCount: Int?,
+ 
+ func canReplyInChat(_ chatPresentationInterfaceState: ChatPresentationInterfaceState, accountPeerId: EnginePeer.Id) -> Bool {
+     if case let .customChatContents(contents) = chatPresentationInterfaceState.subject, case .hashTagSearch = contents.kind {
+-        return true
++        return !(contents is MessageEditHistoryContents)
+     }
+     if case .customChatContents = chatPresentationInterfaceState.chatLocation {
+         return true
+@@ -495,6 +495,9 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+     guard let interfaceInteraction = interfaceInteraction, let controllerInteraction = controllerInteraction else {
+         return .single(ContextController.Items(content: .list([])))
+     }
++    if let message = messages.first, case let .customChatContents(contents) = chatPresentationInterfaceState.subject, contents is MessageEditHistoryContents {
++        return .single(ContextController.Items(content: .list(messageEditHistoryContextMenuItems(message: message, strings: chatPresentationInterfaceState.strings))))
++    }
+     if let message = messages.first {
+         if message.id.namespace < 0 {
+             return .single(ContextController.Items(content: .list([])))
+@@ -2368,6 +2371,18 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+             }
+         }
+         
++        if let editedMessage = messages.first(where: { !$0.editHistory.isEmpty }) {
++            let isRussian = chatPresentationInterfaceState.strings.primaryComponent.languageCode.hasPrefix("ru")
++            actions.insert(.action(ContextMenuActionItem(text: isRussian ? "История изменений" : "Edit History", icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Time"), color: theme.actionSheet.primaryTextColor)
++            }, action: { _, f in
++                f(.dismissWithoutContent)
++                let contents = MessageEditHistoryContents(message: editedMessage, isRussian: isRussian)
++                let controller = context.sharedContext.makeChatController(context: context, chatLocation: .customChatContents, subject: .customChatContents(contents: contents), botStart: nil, mode: .standard(.default), params: nil)
++                controllerInteraction.navigationController()?.pushViewController(controller)
++            })), at: 0)
++        }
++        
+         // Bubble mode off: a message shows no time of its own (the first of a run has it next to the name) and a post no
+         // signature, so an incoming message's menu starts with them, in one block with the other rows about the message
+         // (spec 5.9).
+diff --git a/submodules/TelegramUI/Sources/MessageEditHistoryContents.swift b/submodules/TelegramUI/Sources/MessageEditHistoryContents.swift
+new file mode 100644
+index 0000000..0277c6e
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/MessageEditHistoryContents.swift
+@@ -0,0 +1,122 @@
++import Foundation
++import UIKit
++import Display
++import TelegramCore
++import SwiftSignalKit
++import AccountContext
++import ContextUI
++import Pasteboard
++import AppBundle
++import TelegramPresentationData
++
++/// The edit history of a message as a read-only chat: every earlier version as it looked (`MessageEditHistoryAttribute`),
++/// the oldest first, then the message as it is now. Its rows are not stored messages: their ids are local ones.
++final class MessageEditHistoryContents: ChatCustomContentsProtocol {
++    let kind: ChatCustomContentsKind = .hashTagSearch(publicPosts: true)
++    let title: String
++    let subtitle: String
++    
++    private let view: EngineRawMessageHistoryView
++    
++    var historyView: Signal<(EngineRawMessageHistoryView, EngineViewUpdateType), NoError> {
++        return .single((self.view, .Initial))
++    }
++    
++    var messageLimit: Int? {
++        return nil
++    }
++    
++    var hashtagSearchResultsUpdate: ((SearchMessagesResult, SearchMessagesState)) -> Void = { _ in }
++    
++    init(message: EngineRawMessage, isRussian: Bool) {
++        let versions = message.editHistory
++        var currentDate = message.timestamp
++        for attribute in message.attributes {
++            if let attribute = attribute as? EditedMessageAttribute {
++                currentDate = max(currentDate, attribute.date)
++            }
++        }
++        
++        var messages: [EngineRawMessage] = []
++        for version in versions {
++            messages.append(messageEditHistoryRow(message: message, index: messages.count, timestamp: max(message.timestamp, version.date), text: version.text, attributes: version.attributes, media: version.media))
++        }
++        messages.append(messageEditHistoryRow(message: message, index: messages.count, timestamp: currentDate, text: message.text, attributes: MessageEditHistoryAttribute.displayAttributes(message.attributes), media: message.media))
++        messages.sort(by: { $0.index < $1.index })
++        
++        self.title = isRussian ? "История изменений" : "Edit History"
++        self.subtitle = isRussian ? "изменений: \(versions.count), внизу текущее" : "\(versions.count) edits, the current one is last"
++        self.view = EngineRawMessageHistoryView(tag: nil, namespaces: .all, entries: messages.map { message in
++            return EngineRawMessageHistoryEntry(message: message, isRead: true, location: nil, monthLocation: nil, attributes: EngineRawMutableMessageHistoryEntryAttributes(authorIsContact: false))
++        }, holeEarlier: false, holeLater: false, isLoading: false)
++    }
++    
++    func enqueueMessages(messages: [EnqueueMessage]) {
++    }
++    
++    func deleteMessages(ids: [EngineMessage.Id]) {
++    }
++    
++    func editMessage(id: EngineMessage.Id, text: String, media: RequestEditMessageMedia, entities: TextEntitiesMessageAttribute?, webpagePreviewAttribute: WebpagePreviewMessageAttribute?, disableUrlPreview: Bool) {
++    }
++    
++    func quickReplyUpdateShortcut(value: String) {
++    }
++    
++    func businessLinkUpdate(message: String, entities: [MessageTextEntity], title: String?) {
++    }
++    
++    func loadMore() {
++    }
++    
++    func hashtagSearchUpdate(query: String) {
++    }
++}
++
++private func messageEditHistoryRow(message: EngineRawMessage, index: Int, timestamp: Int32, text: String, attributes: [EngineMessage.Attribute], media: [EngineRawMedia]) -> EngineRawMessage {
++    return EngineRawMessage(
++        stableId: UInt32(index + 1),
++        stableVersion: 0,
++        id: EngineMessage.Id(peerId: message.id.peerId, namespace: Namespaces.Message.Local, id: Int32(index + 1)),
++        globallyUniqueId: nil,
++        groupingKey: nil,
++        groupInfo: nil,
++        threadId: nil,
++        timestamp: timestamp,
++        flags: message.flags,
++        tags: [],
++        globalTags: [],
++        localTags: [],
++        customTags: [],
++        forwardInfo: message.forwardInfo,
++        author: message.author,
++        text: text,
++        attributes: attributes,
++        media: media,
++        peers: message.peers,
++        associatedMessages: EngineSimpleDictionary<EngineMessage.Id, EngineRawMessage>(),
++        associatedMessageIds: [],
++        associatedMedia: message.associatedMedia,
++        associatedThreadInfo: nil,
++        associatedStories: [:]
++    )
++}
++
++/// A version of the message can only be copied.
++func messageEditHistoryContextMenuItems(message: EngineRawMessage, strings: PresentationStrings) -> [ContextMenuItem] {
++    if message.text.isEmpty {
++        return []
++    }
++    return [.action(ContextMenuActionItem(text: strings.Conversation_ContextMenuCopy, icon: { theme in
++        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.actionSheet.primaryTextColor)
++    }, action: { _, f in
++        var entities: [MessageTextEntity]?
++        for attribute in message.attributes {
++            if let attribute = attribute as? TextEntitiesMessageAttribute {
++                entities = attribute.entities
++            }
++        }
++        storeMessageTextInPasteboard(message.text, entities: entities)
++        f(.default)
++    }))]
++}
